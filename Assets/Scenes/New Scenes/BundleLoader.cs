@@ -8,7 +8,7 @@ using TMPro;
 public class BundleLoader : MonoBehaviour
 {
     [Header("Server Info")]
-    public string serverRoot = "https://raw.githubusercontent.com/Redsilog/ContainerServer/main/";
+    public string serverRoot = "https://raw.githubusercontent.com/Redsilog/ContainerServer/main/Start/";
 
     [Header("Status UI (Optional)")]
     public TextMeshProUGUI statusText;
@@ -16,8 +16,15 @@ public class BundleLoader : MonoBehaviour
     [Header("Dynamic UI Settings")]
     [Tooltip("Drag your MenuButton Prefab here")]
     public GameObject buttonPrefab;
-    [Tooltip("Drag your MenuContainer (with the Vertical Layout Group) here")]
+
+    [Tooltip("Drag your circular Back Button Prefab here")]
+    public GameObject backButtonPrefab;
+
+    [Tooltip("Drag your MenuContainer with the Vertical Layout Group here")]
     public Transform uiContainer;
+
+    [Tooltip("Drag your BackButtonHolder here. This should be separate from MenuContainer.")]
+    public Transform backButtonParent;
 
     private AssetBundle currentLoadedBundle = null;
     private ServerManifest manifest = null;
@@ -69,9 +76,9 @@ public class BundleLoader : MonoBehaviour
         UpdateStatus("Checking local cache...");
 
         // Combines base URL with the relative bundle path from JSON
-        string downloadUrl = $"{serverRoot}{lesson.bundlePath}"; 
-        
-        // Extract just the file name (e.g., "lesson_101_1") so it saves nicely in persistent data
+        string downloadUrl = $"{serverRoot}{lesson.bundlePath}";
+
+        // Extract just the file name so it saves nicely in persistent data
         string fileName = Path.GetFileName(lesson.bundlePath);
         string cacheFilePath = Path.Combine(Application.persistentDataPath, fileName);
 
@@ -103,6 +110,7 @@ public class BundleLoader : MonoBehaviour
                     int progressPercentage = Mathf.RoundToInt(request.downloadProgress * 100f);
                     statusText.text = $"Downloading: {progressPercentage}%";
                 }
+
                 yield return null;
             }
 
@@ -131,19 +139,25 @@ public class BundleLoader : MonoBehaviour
         }
 
         AssetBundleCreateRequest bundleLoadRequest = AssetBundle.LoadFromFileAsync(bundlePath);
-        while (!bundleLoadRequest.isDone) yield return null;
+
+        while (!bundleLoadRequest.isDone)
+        {
+            yield return null;
+        }
 
         currentLoadedBundle = bundleLoadRequest.assetBundle;
 
         if (currentLoadedBundle != null)
         {
             string[] scenePaths = currentLoadedBundle.GetAllScenePaths();
+
             if (scenePaths.Length > 0)
             {
-                string sceneToLoad = scenePaths[0]; 
+                string sceneToLoad = scenePaths[0];
+
                 foreach (string path in scenePaths)
                 {
-                    if (path.ToLower().Contains("title")) 
+                    if (path.ToLower().Contains("title"))
                     {
                         sceneToLoad = path;
                         break;
@@ -151,8 +165,13 @@ public class BundleLoader : MonoBehaviour
                 }
 
                 UpdateStatus("Launching scene...");
+
                 AsyncOperation asyncLoad = SceneManager.LoadSceneAsync(sceneToLoad);
-                while (!asyncLoad.isDone) yield return null;
+
+                while (!asyncLoad.isDone)
+                {
+                    yield return null;
+                }
             }
             else
             {
@@ -167,7 +186,10 @@ public class BundleLoader : MonoBehaviour
 
     private void UpdateStatus(string message)
     {
-        if (statusText != null) statusText.text = message;
+        if (statusText != null)
+        {
+            statusText.text = message;
+        }
     }
 
     private void GenerateMainMenuUI()
@@ -178,7 +200,7 @@ public class BundleLoader : MonoBehaviour
 
     public void ShowGradeSelection()
     {
-        ClearContainer();
+        ClearPage();
         UpdateStatus("Select a Grade");
 
         if (manifest == null || manifest.grades == null) return;
@@ -187,7 +209,9 @@ public class BundleLoader : MonoBehaviour
         {
             GameObject btnObj = Instantiate(buttonPrefab, uiContainer);
             MenuButton menuBtn = btnObj.GetComponent<MenuButton>();
+
             menuBtn.SetupAsGrade(grade, this);
+            AdjustButtonTextSize(menuBtn);
         }
     }
 
@@ -199,17 +223,19 @@ public class BundleLoader : MonoBehaviour
 
     private void ShowUnitSelection()
     {
-        ClearContainer();
+        ClearPage();
         UpdateStatus($"Grade {selectedGrade.gradeNumber} > Select a Unit");
 
-        // Spawn a handy navigation Back button to return to Grade Select
+        // Back button is separate from the menu button layout
         CreateBackButton(ShowGradeSelection);
 
         foreach (UnitData unit in selectedGrade.units)
         {
             GameObject btnObj = Instantiate(buttonPrefab, uiContainer);
             MenuButton menuBtn = btnObj.GetComponent<MenuButton>();
+
             menuBtn.SetupAsUnit(unit, this);
+            AdjustButtonTextSize(menuBtn);
         }
     }
 
@@ -221,37 +247,90 @@ public class BundleLoader : MonoBehaviour
 
     private void ShowLessonSelection()
     {
-        ClearContainer();
+        ClearPage();
         UpdateStatus($"Grade {selectedGrade.gradeNumber} > Unit {selectedUnit.unitNumber} > Lessons");
 
-        // Spawn a handy navigation Back button to return to Unit Select
+        // Back button is separate from the menu button layout
         CreateBackButton(ShowUnitSelection);
 
         foreach (LessonData lesson in selectedUnit.lessons)
         {
             GameObject btnObj = Instantiate(buttonPrefab, uiContainer);
             MenuButton menuBtn = btnObj.GetComponent<MenuButton>();
+
             menuBtn.SetupAsLesson(lesson, this);
+            AdjustButtonTextSize(menuBtn);
         }
     }
 
-    // Helper: Clears old generated buttons out of the layout group before drawing new ones
-    private void ClearContainer()
+    // Helper: Makes menu button text smaller by 0.5 for each character over 7
+    private void AdjustButtonTextSize(MenuButton menuBtn)
     {
+        if (menuBtn == null || menuBtn.buttonText == null) return;
+
+        int characterCount = menuBtn.buttonText.text.Length;
+
+        if (characterCount > 7)
+        {
+            int extraCharacters = characterCount - 7;
+            menuBtn.buttonText.fontSize -= extraCharacters * 0.5f;
+        }
+    }
+
+    // Helper: Clears both the menu buttons and the separate back button
+    private void ClearPage()
+    {
+        ClearMenuButtons();
+        ClearBackButton();
+    }
+
+    // Helper: Clears old generated menu buttons out of the layout group
+    private void ClearMenuButtons()
+    {
+        if (uiContainer == null) return;
+
         foreach (Transform child in uiContainer)
         {
             Destroy(child.gameObject);
         }
     }
 
-    // Helper: Generates a dedicated custom Back button 
+    // Helper: Clears the old generated back button
+    private void ClearBackButton()
+    {
+        if (backButtonParent == null) return;
+
+        foreach (Transform child in backButtonParent)
+        {
+            Destroy(child.gameObject);
+        }
+    }
+
+    // Helper: Generates a separate circular Back button
     private void CreateBackButton(UnityEngine.Events.UnityAction backAction)
     {
-        GameObject backBtnObj = Instantiate(buttonPrefab, uiContainer);
-        MenuButton menuBtn = backBtnObj.GetComponent<MenuButton>();
-        menuBtn.buttonText.text = "<-- Back";
-        
+        if (backButtonPrefab == null)
+        {
+            Debug.LogError("[BundleLoader] Back Button Prefab is missing. Assign your circular back button prefab in the Inspector.");
+            return;
+        }
+
+        if (backButtonParent == null)
+        {
+            Debug.LogError("[BundleLoader] Back Button Parent is missing. Create a BackButtonHolder and assign it in the Inspector.");
+            return;
+        }
+
+        GameObject backBtnObj = Instantiate(backButtonPrefab, backButtonParent);
+
         UnityEngine.UI.Button btnComp = backBtnObj.GetComponent<UnityEngine.UI.Button>();
+
+        if (btnComp == null)
+        {
+            Debug.LogError("[BundleLoader] Back Button Prefab needs a Button component.");
+            return;
+        }
+
         btnComp.onClick.RemoveAllListeners();
         btnComp.onClick.AddListener(backAction);
     }
@@ -261,7 +340,7 @@ public class BundleLoader : MonoBehaviour
 public class LessonData
 {
     public string lessonName;
-    public string bundlePath; // e.g., "Grade_1/Unit_1/lesson_101_1"
+    public string bundlePath;
 }
 
 [System.Serializable]
