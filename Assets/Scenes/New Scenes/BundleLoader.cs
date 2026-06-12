@@ -3,45 +3,47 @@ using UnityEngine.Networking;
 using UnityEngine.SceneManagement;
 using System.Collections;
 using System.IO;
+using System.Collections.Generic;
 using TMPro;
 
 public class BundleLoader : MonoBehaviour
 {
     [Header("Server Info")]
-    public string serverRoot = "https://raw.githubusercontent.com/Redsilog/ContainerServer/main/Start/";
+    public string serverRoot = "https://raw.githubusercontent.com/Redsilog/ContainerServer/main/";
+
+    [Header("Screen Panels")]
+    public GameObject startScreenPanel;
+    public GameObject menuPanel;
 
     [Header("Status UI (Optional)")]
     public TextMeshProUGUI statusText;
 
     [Header("Dynamic UI Settings")]
-    [Tooltip("Drag your MenuButton Prefab here")]
     public GameObject buttonPrefab;
-
-    [Tooltip("Drag your circular Back Button Prefab here")]
     public GameObject backButtonPrefab;
-
-    [Tooltip("Drag your MenuContainer with the Vertical Layout Group here")]
     public Transform uiContainer;
-
-    [Tooltip("Drag your BackButtonHolder here. This should be separate from MenuContainer.")]
     public Transform backButtonParent;
 
-    private AssetBundle currentLoadedBundle = null;
+    // 🔥 THE GLOBAL FIX: Track all actively loaded bundles across scene reloads.
+    // Being static prevents this list from being wiped out when returning to the Hub.
+    private static Dictionary<string, AssetBundle> loadedBundlesCache = new Dictionary<string, AssetBundle>();
+    
     private ServerManifest manifest = null;
-
-    // These variables keep track of where the user is in the menu flow
     private GradeData selectedGrade = null;
     private UnitData selectedUnit = null;
 
     void Start()
     {
-        // Automatically fetch the available structure when the container app opens
+        if (startScreenPanel != null) startScreenPanel.SetActive(true);
+        if (menuPanel != null) menuPanel.SetActive(false);
+
+        UpdateStatus(""); 
         StartCoroutine(DownloadManifest());
     }
 
     private IEnumerator DownloadManifest()
     {
-        UpdateStatus("Loading course directory...");
+        UpdateStatus("Connecting to server...");
         string manifestUrl = $"{serverRoot}manifest.json";
 
         using (UnityWebRequest request = UnityWebRequest.Get(manifestUrl))
@@ -51,21 +53,30 @@ public class BundleLoader : MonoBehaviour
             if (request.isNetworkError || request.isHttpError)
             {
                 Debug.LogError($"[BundleLoader] Failed to fetch manifest: {request.error}");
-                UpdateStatus("Failed to load menu. Check internet connection.");
+                UpdateStatus("Connection error. Check internet connection.");
             }
             else
             {
-                // Parse the JSON data into our C# objects
                 manifest = JsonUtility.FromJson<ServerManifest>(request.downloadHandler.text);
-                UpdateStatus("Select a Grade to begin!");
-                GenerateMainMenuUI();
+                UpdateStatus(""); 
             }
         }
     }
 
-    /// <summary>
-    /// PUBLIC TRIGGER FUNCTION: Call this from your UI dynamic lesson buttons!
-    /// </summary>
+    public void OnStartButtonPressed()
+    {
+        if (manifest == null)
+        {
+            UpdateStatus("Still connecting... Please wait a moment.");
+            return;
+        }
+
+        if (startScreenPanel != null) startScreenPanel.SetActive(false);
+        if (menuPanel != null) menuPanel.SetActive(true);
+
+        ShowGradeSelection();
+    }
+
     public void LoadGame(LessonData lesson)
     {
         StartCoroutine(MasterDownloadSequence(lesson));
@@ -75,10 +86,7 @@ public class BundleLoader : MonoBehaviour
     {
         UpdateStatus("Checking local cache...");
 
-        // Combines base URL with the relative bundle path from JSON
         string downloadUrl = $"{serverRoot}{lesson.bundlePath}";
-
-        // Extract just the file name so it saves nicely in persistent data
         string fileName = Path.GetFileName(lesson.bundlePath);
         string cacheFilePath = Path.Combine(Application.persistentDataPath, fileName);
 
@@ -110,7 +118,6 @@ public class BundleLoader : MonoBehaviour
                     int progressPercentage = Mathf.RoundToInt(request.downloadProgress * 100f);
                     statusText.text = $"Downloading: {progressPercentage}%";
                 }
-
                 yield return null;
             }
 
@@ -122,6 +129,12 @@ public class BundleLoader : MonoBehaviour
             else
             {
                 UpdateStatus("Saving files to device...");
+                
+                if (File.Exists(savePath))
+                {
+                    File.Delete(savePath);
+                }
+
                 File.WriteAllBytes(savePath, request.downloadHandler.data);
                 yield return StartCoroutine(LoadBundleAndPlay(savePath));
             }
@@ -131,25 +144,66 @@ public class BundleLoader : MonoBehaviour
     private IEnumerator LoadBundleAndPlay(string bundlePath)
     {
         UpdateStatus("Loading game...");
+        AssetBundle targetBundle = null;
 
-        if (currentLoadedBundle != null)
+        // Clean up string formatting to prevent dictionary key mismatches
+        string normalizedPath = bundlePath.Replace("\\", "/").ToLower();
+
+        // 1. CHECK STATIC DICTIONARY CACHE: 
+        // If the bundle is already registered as loaded, reuse it!
+        if (loadedBundlesCache.ContainsKey(normalizedPath) && loadedBundlesCache[normalizedPath] != null)
         {
-            currentLoadedBundle.Unload(true);
-            currentLoadedBundle = null;
+            Debug.Log($"[BundleLoader] Reusing already active instance for: {normalizedPath}");
+            targetBundle = loadedBundlesCache[normalizedPath];
+        }
+        else
+        {
+            // If the path was tracked but the underlying reference became null, purge the dead key
+            if (loadedBundlesCache.ContainsKey(normalizedPath))
+            {
+                loadedBundlesCache.Remove(normalizedPath);
+            }
+
+            // 2. BACKBOARD LOAD PATTERN:
+            // Attempt an async direct file read first to see if Unity's registry is clear
+            AssetBundleCreateRequest bundleLoadRequest = AssetBundle.LoadFromFileAsync(bundlePath);
+            while (!bundleLoadRequest.isDone)
+            {
+                yield return null;
+            }
+
+            targetBundle = bundleLoadRequest.assetBundle;
+
+            // 3. SECURE FALLBACK:
+            // If direct file loading returned null because of a lingering memory handle registration,
+            // request the file via web request with streaming options to handle the locked file cleanly.
+            if (targetBundle == null)
+            {
+                Debug.LogWarning("[BundleLoader] File lock detected. Switching to local web request bypass...");
+                string localUri = "file://" + normalizedPath;
+                
+                using (UnityWebRequest bundleRequest = UnityWebRequestAssetBundle.GetAssetBundle(localUri))
+                {
+                    yield return bundleRequest.SendWebRequest();
+
+                    if (!bundleRequest.isNetworkError && !bundleRequest.isHttpError)
+                    {
+                        targetBundle = DownloadHandlerAssetBundle.GetContent(bundleRequest);
+                    }
+                }
+            }
+
+            // Save the valid bundle pointer to the global cache dictionary
+            if (targetBundle != null)
+            {
+                loadedBundlesCache.Add(normalizedPath, targetBundle);
+            }
         }
 
-        AssetBundleCreateRequest bundleLoadRequest = AssetBundle.LoadFromFileAsync(bundlePath);
-
-        while (!bundleLoadRequest.isDone)
+        // 4. SCENE MANIFEST LAUNCH ROUTINE
+        if (targetBundle != null)
         {
-            yield return null;
-        }
-
-        currentLoadedBundle = bundleLoadRequest.assetBundle;
-
-        if (currentLoadedBundle != null)
-        {
-            string[] scenePaths = currentLoadedBundle.GetAllScenePaths();
+            string[] scenePaths = targetBundle.GetAllScenePaths();
 
             if (scenePaths.Length > 0)
             {
@@ -165,11 +219,18 @@ public class BundleLoader : MonoBehaviour
                 }
 
                 UpdateStatus("Launching scene...");
+                yield return null; // Force text render pipeline refresh
 
                 AsyncOperation asyncLoad = SceneManager.LoadSceneAsync(sceneToLoad);
 
                 while (!asyncLoad.isDone)
                 {
+                    if (statusText != null)
+                    {
+                        float normalizedProgress = Mathf.Clamp01(asyncLoad.progress / 0.9f);
+                        int progressPercentage = Mathf.RoundToInt(normalizedProgress * 100f);
+                        statusText.text = $"Launching scene... {progressPercentage}%";
+                    }
                     yield return null;
                 }
             }
@@ -180,7 +241,7 @@ public class BundleLoader : MonoBehaviour
         }
         else
         {
-            UpdateStatus("Platform Error! Incompatible file.");
+            UpdateStatus("Loading Error! Please try again.");
         }
     }
 
@@ -190,12 +251,6 @@ public class BundleLoader : MonoBehaviour
         {
             statusText.text = message;
         }
-    }
-
-    private void GenerateMainMenuUI()
-    {
-        // When the app boots and manifest downloads successfully, show the Grade screen options first
-        ShowGradeSelection();
     }
 
     public void ShowGradeSelection()
@@ -224,9 +279,8 @@ public class BundleLoader : MonoBehaviour
     private void ShowUnitSelection()
     {
         ClearPage();
-        UpdateStatus($"Grade {selectedGrade.gradeNumber} > Select a Unit");
+        UpdateStatus($"Select a Unit");
 
-        // Back button is separate from the menu button layout
         CreateBackButton(ShowGradeSelection);
 
         foreach (UnitData unit in selectedGrade.units)
@@ -248,9 +302,8 @@ public class BundleLoader : MonoBehaviour
     private void ShowLessonSelection()
     {
         ClearPage();
-        UpdateStatus($"Grade {selectedGrade.gradeNumber} > Unit {selectedUnit.unitNumber} > Lessons");
+        UpdateStatus($"Select a Lesson");
 
-        // Back button is separate from the menu button layout
         CreateBackButton(ShowUnitSelection);
 
         foreach (LessonData lesson in selectedUnit.lessons)
@@ -263,13 +316,11 @@ public class BundleLoader : MonoBehaviour
         }
     }
 
-    // Helper: Makes menu button text smaller by 0.5 for each character over 7
     private void AdjustButtonTextSize(MenuButton menuBtn)
     {
         if (menuBtn == null || menuBtn.buttonText == null) return;
 
         int characterCount = menuBtn.buttonText.text.Length;
-
         if (characterCount > 7)
         {
             int extraCharacters = characterCount - 7;
@@ -277,14 +328,12 @@ public class BundleLoader : MonoBehaviour
         }
     }
 
-    // Helper: Clears both the menu buttons and the separate back button
     private void ClearPage()
     {
         ClearMenuButtons();
         ClearBackButton();
     }
 
-    // Helper: Clears old generated menu buttons out of the layout group
     private void ClearMenuButtons()
     {
         if (uiContainer == null) return;
@@ -295,7 +344,6 @@ public class BundleLoader : MonoBehaviour
         }
     }
 
-    // Helper: Clears the old generated back button
     private void ClearBackButton()
     {
         if (backButtonParent == null) return;
@@ -306,30 +354,14 @@ public class BundleLoader : MonoBehaviour
         }
     }
 
-    // Helper: Generates a separate circular Back button
     private void CreateBackButton(UnityEngine.Events.UnityAction backAction)
     {
-        if (backButtonPrefab == null)
-        {
-            Debug.LogError("[BundleLoader] Back Button Prefab is missing. Assign your circular back button prefab in the Inspector.");
-            return;
-        }
-
-        if (backButtonParent == null)
-        {
-            Debug.LogError("[BundleLoader] Back Button Parent is missing. Create a BackButtonHolder and assign it in the Inspector.");
-            return;
-        }
+        if (backButtonPrefab == null || backButtonParent == null) return;
 
         GameObject backBtnObj = Instantiate(backButtonPrefab, backButtonParent);
-
         UnityEngine.UI.Button btnComp = backBtnObj.GetComponent<UnityEngine.UI.Button>();
 
-        if (btnComp == null)
-        {
-            Debug.LogError("[BundleLoader] Back Button Prefab needs a Button component.");
-            return;
-        }
+        if (btnComp == null) return;
 
         btnComp.onClick.RemoveAllListeners();
         btnComp.onClick.AddListener(backAction);
@@ -347,18 +379,18 @@ public class LessonData
 public class UnitData
 {
     public int unitNumber;
-    public System.Collections.Generic.List<LessonData> lessons;
+    public List<LessonData> lessons;
 }
 
 [System.Serializable]
 public class GradeData
 {
     public int gradeNumber;
-    public System.Collections.Generic.List<UnitData> units;
+    public List<UnitData> units;
 }
 
 [System.Serializable]
 public class ServerManifest
 {
-    public System.Collections.Generic.List<GradeData> grades;
+    public List<GradeData> grades;
 }
